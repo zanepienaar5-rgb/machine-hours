@@ -17,6 +17,9 @@ create or replace function mlog.code() returns text language sql volatile set se
  select string_agg(substr(&#x27;ABCDEFGHJKMNPQRSTUVWXYZ23456789&#x27;,1+(get_byte(b,i)%31),1)||case when i=4 then &#x27;-&#x27; else &#x27;&#x27; end,&#x27;&#x27; order by i)
  from (select decode(replace(gen_random_uuid()::text,&#x27;-&#x27;,&#x27;&#x27;),&#x27;hex&#x27;) b) x,generate_series(0,11) i where i not in(6,8) $$;
 update mlog.teams set boss_code=mlog.code() where boss_code is null;
+-- the game: one high score list, also for the people of the spot check app
+alter table mlog.teams add column if not exists game_code text unique;update mlog.teams set game_code=mlog.code() where game_code is null;
+create table if not exists mlog.scores(team uuid not null references mlog.teams on delete cascade,who text not null,name text not null,best int not null default 0,plays int not null default 0,at timestamptz not null default now(),primary key(team,who));alter table mlog.scores enable row level security;
 create or replace function mlog.who(k text,need text) returns mlog.members language plpgsql volatile set search_path=&#x27;&#x27; as $$
 declare m mlog.members;begin
  select * into m from mlog.members where key_hash=sha256(convert_to(coalesce(k,&#x27;&#x27;),&#x27;UTF8&#x27;));
@@ -102,6 +105,14 @@ declare m mlog.members:=mlog.who(k,&#x27;admin&#x27;);begin
  elsif act=&#x27;rename&#x27; and length(trim(coalesce(val,&#x27;&#x27;))) between 1 and 60 then update mlog.teams set name=trim(val),rev=rev+1 where id=m.team;
  else raise exception &#x27;BAD_ITEM&#x27;;end if;
  return public.mh_people(k);end $$;
+create or replace function public.mh_game(k text,code text,player text,pts int) returns json language plpgsql security definer set search_path=&#x27;&#x27; as $$
+declare m mlog.members;t mlog.teams;n text;begin
+ if k is not null then m:=mlog.who(k,&#x27;look&#x27;);select * into t from mlog.teams where id=m.team;n:=m.name;
+  if t.game_code is null then update mlog.teams set game_code=mlog.code() where id=t.id returning * into t;end if;
+ else select * into t from mlog.teams where game_code=code;if t.id is null then raise exception &#x27;NOT_IN&#x27;;end if;n:=left(trim(regexp_replace(coalesce(player,&#x27;&#x27;),&#x27;\s+&#x27;,&#x27; &#x27;,&#x27;g&#x27;)),40);end if;
+ if pts is not null and pts between 1 and 99999 and n&lt;&gt;&#x27;&#x27; and (exists(select 1 from mlog.scores where team=t.id and who=lower(n)) or (select count(*) from mlog.scores where team=t.id)&lt;200) then
+  insert into mlog.scores as c(team,who,name,best,plays) values(t.id,lower(n),n,pts,1) on conflict(team,who) do update set best=greatest(c.best,excluded.best),plays=c.plays+1,at=case when excluded.best&gt;c.best then now() else c.at end;end if;
+ return json_build_object(&#x27;code&#x27;,case when k is not null then t.game_code end,&#x27;top&#x27;,(select coalesce(json_agg(x),&#x27;[]&#x27;) from(select name n,best b from mlog.scores where team=t.id order by best desc,at limit 20)x));end $$;
 do $$declare f text;begin
  for f in select p.oid::regprocedure::text from pg_proc p join pg_namespace n on n.oid=p.pronamespace where n.nspname=&#x27;mlog&#x27; or (n.nspname=&#x27;public&#x27; and p.proname like &#x27;mh\_%&#x27;) loop
   execute &#x27;revoke all on function &#x27;||f||&#x27; from public&#x27;;
