@@ -1,0 +1,105 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>Copy the setup</title><style>body{font:18px/1.5 system-ui,sans-serif;margin:0;padding:28px 20px;background:#ffc416;color:#1e1c18}button{font:700 22px system-ui;width:100%;padding:22px;border:0;border-radius:10px;background:#1e1c18;color:#fff}textarea{width:100%;height:120px;margin-top:24px;box-sizing:border-box;font:12px monospace}</style></head><body><h1 style="margin-top:0">Machine Hours setup</h1><button id="b">Copy the setup</button><p id="m">Tap the button, then go back to Supabase and paste it.</p><textarea id="t" readonly aria-label="Setup text">-- Machine hours app: run this once. It does not touch the spot check app.
+begin;
+create schema if not exists mlog;
+revoke all on schema mlog from public;
+create table if not exists mlog.teams(id uuid primary key default gen_random_uuid(),name text not null,edit_code text not null unique,look_code text not null unique,rev bigint not null default 1,created_at timestamptz not null default now());
+create table if not exists mlog.members(id uuid primary key default gen_random_uuid(),team uuid not null references mlog.teams on delete cascade,name text not null,role text not null check(role in(&#x27;admin&#x27;,&#x27;edit&#x27;,&#x27;look&#x27;)),key_hash bytea not null unique,seen timestamptz not null default now());
+create table if not exists mlog.docs(team uuid not null references mlog.teams on delete cascade,kind text not null check(kind in(&#x27;machines&#x27;,&#x27;shifts&#x27;,&#x27;downs&#x27;,&#x27;damage&#x27;,&#x27;meta&#x27;)),id text not null,data jsonb,rev bigint not null default 1,primary key(team,kind,id));
+create index if not exists docs_rev on mlog.docs(team,rev);
+create index if not exists members_team on mlog.members(team);
+alter table mlog.teams enable row level security;alter table mlog.members enable row level security;alter table mlog.docs enable row level security;
+
+create or replace function mlog.code() returns text language sql volatile set search_path=&#x27;&#x27; as $$
+ select string_agg(substr(&#x27;ABCDEFGHJKMNPQRSTUVWXYZ23456789&#x27;,1+(get_byte(b,i)%31),1)||case when i=4 then &#x27;-&#x27; else &#x27;&#x27; end,&#x27;&#x27; order by i)
+ from (select decode(replace(gen_random_uuid()::text,&#x27;-&#x27;,&#x27;&#x27;),&#x27;hex&#x27;) b) x,generate_series(0,11) i where i not in(6,8) $$;
+create or replace function mlog.who(k text,need text) returns mlog.members language plpgsql volatile set search_path=&#x27;&#x27; as $$
+declare m mlog.members;begin
+ select * into m from mlog.members where key_hash=sha256(convert_to(coalesce(k,&#x27;&#x27;),&#x27;UTF8&#x27;));
+ if not found then raise exception &#x27;NOT_IN&#x27;;end if;
+ if (need=&#x27;edit&#x27; and m.role=&#x27;look&#x27;) or (need=&#x27;admin&#x27; and m.role&lt;&gt;&#x27;admin&#x27;) then raise exception &#x27;LOOK_ONLY&#x27;;end if;
+ return m;end $$;
+create or replace function mlog.enter(t uuid,nm text,r text) returns text language plpgsql volatile set search_path=&#x27;&#x27; as $$
+declare k text:=replace(gen_random_uuid()::text||gen_random_uuid()::text,&#x27;-&#x27;,&#x27;&#x27;);begin
+ if length(trim(coalesce(nm,&#x27;&#x27;)))&lt;1 or length(nm)&gt;60 then raise exception &#x27;BAD_NAME&#x27;;end if;
+ if (select count(*) from mlog.members where team=t)&gt;=300 then raise exception &#x27;FULL&#x27;;end if;
+ insert into mlog.members(team,name,role,key_hash) values(t,trim(nm),r,sha256(convert_to(k,&#x27;UTF8&#x27;)));return k;end $$;
+
+create or replace function public.mh_create(team_name text,my_name text) returns json language plpgsql security definer set search_path=&#x27;&#x27; as $$
+declare t uuid;begin
+ if length(trim(coalesce(team_name,&#x27;&#x27;)))&lt;1 or length(team_name)&gt;60 then raise exception &#x27;BAD_NAME&#x27;;end if;
+ if (select count(*) from mlog.teams where created_at&gt;now()-interval &#x27;1 day&#x27;)&gt;=30 then raise exception &#x27;BUSY&#x27;;end if;
+ insert into mlog.teams(name,edit_code,look_code) values(trim(team_name),mlog.code(),mlog.code()) returning id into t;
+ return json_build_object(&#x27;key&#x27;,mlog.enter(t,my_name,&#x27;admin&#x27;));end $$;
+create or replace function public.mh_join(code text,my_name text) returns json language plpgsql security definer set search_path=&#x27;&#x27; as $$
+declare t mlog.teams;c text:=upper(regexp_replace(coalesce(code,&#x27;&#x27;),&#x27;[^A-Za-z0-9]&#x27;,&#x27;&#x27;,&#x27;g&#x27;));begin
+ c:=substr(c,1,5)||&#x27;-&#x27;||substr(c,6);
+ select * into t from mlog.teams where edit_code=c or look_code=c;
+ if not found then raise exception &#x27;BAD_CODE&#x27;;end if;
+ return json_build_object(&#x27;key&#x27;,mlog.enter(t.id,my_name,case when t.edit_code=c then &#x27;edit&#x27; else &#x27;look&#x27; end));end $$;
+-- photos of damage and breakdowns
+create table if not exists mlog.photos(id uuid primary key default gen_random_uuid(),team uuid not null,kind text not null check(kind in(&#x27;downs&#x27;,&#x27;damage&#x27;)),doc text not null,img bytea not null,who text not null,at timestamptz not null default now(),foreign key(team,kind,doc) references mlog.docs(team,kind,id) on delete cascade);
+create index if not exists photos_doc on mlog.photos(team,kind,doc);
+alter table mlog.photos enable row level security;
+-- Sends only what changed since &quot;have&quot;. Everything under &quot;priv&quot; (operator names, comments) is left out for look-only people.
+create or replace function public.mh_board(k text,have bigint) returns json language plpgsql security definer set search_path=&#x27;&#x27; as $$
+declare m mlog.members:=mlog.who(k,&#x27;look&#x27;);t mlog.teams;begin
+ select * into t from mlog.teams where id=m.team;
+ if m.seen&lt;now()-interval &#x27;1 hour&#x27; then update mlog.members set seen=now() where id=m.id;end if;
+ if t.rev=have then return json_build_object(&#x27;rev&#x27;,t.rev,&#x27;same&#x27;,true,&#x27;role&#x27;,m.role);end if;
+ return json_build_object(&#x27;rev&#x27;,t.rev,&#x27;team&#x27;,t.name,&#x27;me&#x27;,m.name,&#x27;role&#x27;,m.role,&#x27;docs&#x27;,(select coalesce(json_agg(json_build_object(&#x27;kind&#x27;,d.kind,&#x27;id&#x27;,d.id,&#x27;data&#x27;,case when m.role=&#x27;look&#x27; then d.data-&#x27;priv&#x27; else d.data end)),&#x27;[]&#x27;) from mlog.docs d where d.team=m.team and d.rev&gt;coalesce(have,0) and (d.data is not null or coalesce(have,0)&gt;0)));end $$;
+create or replace function public.mh_save(k text,ops jsonb) returns json language plpgsql security definer set search_path=&#x27;&#x27; as $$
+declare m mlog.members:=mlog.who(k,&#x27;edit&#x27;);o jsonb;r bigint;ki text;i text;begin
+ if jsonb_typeof(ops) is distinct from &#x27;array&#x27; or jsonb_array_length(ops)&gt;1000 or length(ops::text)&gt;2000000 then raise exception &#x27;TOO_BIG&#x27;;end if;
+ update mlog.teams set rev=rev+1 where id=m.team returning rev into r;
+ for o in select * from jsonb_array_elements(ops) loop ki:=o-&gt;&gt;&#x27;kind&#x27;;i:=o-&gt;&gt;&#x27;id&#x27;;
+  if coalesce(i,&#x27;&#x27;)!~&#x27;^[A-Za-z0-9_-]{1,80}$&#x27; or (o-&gt;&gt;&#x27;op&#x27;&lt;&gt;&#x27;delete&#x27; and (jsonb_typeof(o-&gt;&#x27;data&#x27;) is distinct from &#x27;object&#x27; or length(o-&gt;&gt;&#x27;data&#x27;)&gt;60000)) then raise exception &#x27;BAD_ITEM&#x27;;end if;
+  if o-&gt;&gt;&#x27;op&#x27;=&#x27;set&#x27; then insert into mlog.docs values(m.team,ki,i,(o-&gt;&#x27;data&#x27;)||jsonb_build_object(&#x27;who&#x27;,m.name),r) on conflict(team,kind,id) do update set data=excluded.data||case when mlog.docs.data?&#x27;photos&#x27; then jsonb_build_object(&#x27;photos&#x27;,mlog.docs.data-&gt;&#x27;photos&#x27;) else &#x27;{}&#x27;::jsonb end,rev=r;
+  elsif o-&gt;&gt;&#x27;op&#x27;=&#x27;patch&#x27; then update mlog.docs set data=data||(o-&gt;&#x27;data&#x27;)||jsonb_build_object(&#x27;who&#x27;,m.name),rev=r where team=m.team and kind=ki and id=i and data is not null;
+  elsif o-&gt;&gt;&#x27;op&#x27;=&#x27;delete&#x27; then
+   delete from mlog.photos p using mlog.docs d where p.team=m.team and d.team=m.team and d.kind=p.kind and d.id=p.doc and ((p.kind=ki and p.doc=i) or (ki=&#x27;machines&#x27; and d.data-&gt;&gt;&#x27;machine&#x27;=i));
+   update mlog.docs set data=null,rev=r where team=m.team and data is not null and ((kind=ki and id=i) or (ki=&#x27;machines&#x27; and kind in(&#x27;downs&#x27;,&#x27;damage&#x27;) and data-&gt;&gt;&#x27;machine&#x27;=i));
+  else raise exception &#x27;BAD_ITEM&#x27;;end if;
+ end loop;
+ if (select count(*) from mlog.docs where team=m.team)&gt;20000 then raise exception &#x27;FULL&#x27;;end if;
+ return json_build_object(&#x27;rev&#x27;,r);end $$;
+create or replace function mlog.photo_sync(t uuid,ki text,d text) returns void language plpgsql volatile set search_path=&#x27;&#x27; as $$
+declare r bigint;begin
+ update mlog.teams set rev=rev+1 where id=t returning rev into r;
+ update mlog.docs set data=data||jsonb_build_object(&#x27;photos&#x27;,(select coalesce(jsonb_agg(p.id order by p.at),&#x27;[]&#x27;) from mlog.photos p where p.team=t and p.kind=ki and p.doc=d)),rev=r where team=t and kind=ki and id=d and data is not null;end $$;
+create or replace function public.mh_photo_add(k text,kind text,doc text,img text) returns json language plpgsql security definer set search_path=&#x27;&#x27; as $$
+declare m mlog.members:=mlog.who(k,&#x27;edit&#x27;);p uuid;b bytea;begin
+ if length(coalesce(img,&#x27;&#x27;))&lt;100 or length(img)&gt;420000 or left(img,23)&lt;&gt;&#x27;data:image/jpeg;base64,&#x27; then raise exception &#x27;BAD_PHOTO&#x27;;end if;
+ begin b:=decode(substr(img,24),&#x27;base64&#x27;);exception when others then raise exception &#x27;BAD_PHOTO&#x27;;end;
+ if substring(b from 1 for 3)&lt;&gt;&#x27;\xffd8ff&#x27;::bytea then raise exception &#x27;BAD_PHOTO&#x27;;end if;
+ perform 1 from mlog.docs d where d.team=m.team and d.kind=mh_photo_add.kind and d.id=mh_photo_add.doc and d.kind in(&#x27;downs&#x27;,&#x27;damage&#x27;) and d.data is not null for update;
+ if not found then raise exception &#x27;BAD_ITEM&#x27;;end if;
+ if (select count(*) from mlog.photos x where x.team=m.team and x.kind=mh_photo_add.kind and x.doc=mh_photo_add.doc)&gt;=6 then raise exception &#x27;SIX&#x27;;end if;
+ if pg_database_size(current_database())&gt;440000000 then raise exception &#x27;PHOTOS_FULL&#x27;;end if;
+ insert into mlog.photos(team,kind,doc,img,who) values(m.team,mh_photo_add.kind,mh_photo_add.doc,b,m.name) returning id into p;
+ perform mlog.photo_sync(m.team,mh_photo_add.kind,mh_photo_add.doc);return json_build_object(&#x27;id&#x27;,p);end $$;
+create or replace function public.mh_photo(k text,photo uuid) returns json language plpgsql security definer set search_path=&#x27;&#x27; as $$
+declare m mlog.members:=mlog.who(k,&#x27;look&#x27;);r json;begin
+ select json_build_object(&#x27;img&#x27;,&#x27;data:image/jpeg;base64,&#x27;||translate(encode(p.img,&#x27;base64&#x27;),E&#x27;\n&#x27;,&#x27;&#x27;),&#x27;who&#x27;,p.who,&#x27;at&#x27;,p.at) into r from mlog.photos p where p.id=photo and p.team=m.team;
+ if r is null then raise exception &#x27;BAD_ITEM&#x27;;end if;return r;end $$;
+create or replace function public.mh_photo_del(k text,photo uuid) returns json language plpgsql security definer set search_path=&#x27;&#x27; as $$
+declare m mlog.members:=mlog.who(k,&#x27;edit&#x27;);d mlog.photos;begin
+ delete from mlog.photos where id=photo and team=m.team returning * into d;
+ if d.id is not null then perform mlog.photo_sync(m.team,d.kind,d.doc);end if;return json_build_object(&#x27;ok&#x27;,true);end $$;
+create or replace function public.mh_people(k text) returns json language plpgsql security definer set search_path=&#x27;&#x27; as $$
+declare m mlog.members:=mlog.who(k,&#x27;admin&#x27;);begin
+ return json_build_object(&#x27;me&#x27;,m.id,&#x27;edit&#x27;,(select edit_code from mlog.teams where id=m.team),&#x27;look&#x27;,(select look_code from mlog.teams where id=m.team),&#x27;people&#x27;,(select json_agg(json_build_object(&#x27;id&#x27;,id,&#x27;name&#x27;,name,&#x27;role&#x27;,role,&#x27;seen&#x27;,seen) order by name) from mlog.members where team=m.team));end $$;
+create or replace function public.mh_manage(k text,act text,target uuid default null,val text default null) returns json language plpgsql security definer set search_path=&#x27;&#x27; as $$
+declare m mlog.members:=mlog.who(k,&#x27;admin&#x27;);begin
+ if act=&#x27;codes&#x27; then update mlog.teams set edit_code=mlog.code(),look_code=mlog.code() where id=m.team;
+ elsif act=&#x27;remove&#x27; and target&lt;&gt;m.id then delete from mlog.members where id=target and team=m.team;
+ elsif act=&#x27;role&#x27; and target&lt;&gt;m.id and val in(&#x27;admin&#x27;,&#x27;edit&#x27;,&#x27;look&#x27;) then update mlog.members set role=val where id=target and team=m.team;update mlog.teams set rev=rev+1 where id=m.team;
+ elsif act=&#x27;rename&#x27; and length(trim(coalesce(val,&#x27;&#x27;))) between 1 and 60 then update mlog.teams set name=trim(val),rev=rev+1 where id=m.team;
+ else raise exception &#x27;BAD_ITEM&#x27;;end if;
+ return public.mh_people(k);end $$;
+do $$declare f text;begin
+ for f in select p.oid::regprocedure::text from pg_proc p join pg_namespace n on n.oid=p.pronamespace where n.nspname=&#x27;mlog&#x27; or (n.nspname=&#x27;public&#x27; and p.proname like &#x27;mh\_%&#x27;) loop
+  execute &#x27;revoke all on function &#x27;||f||&#x27; from public&#x27;;
+  if f not like &#x27;mlog.%&#x27; then execute &#x27;grant execute on function &#x27;||f||&#x27; to anon&#x27;;end if;end loop;end $$;
+commit;
+notify pgrst,&#x27;reload schema&#x27;;
+</textarea><script>b.onclick=async()=>{try{await navigator.clipboard.writeText(t.value)}catch{t.select();document.execCommand('copy')}b.textContent='Copied';m.textContent='Now paste it in the SQL Editor in Supabase and tap Run.'}</script></body></html>
