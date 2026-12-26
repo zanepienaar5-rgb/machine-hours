@@ -497,9 +497,9 @@ function mountShift(host,H){const root=host.attachShadow({mode:'open'});root.inn
 const iso=d=>d.getFullYear()+'-'+pad(d.getMonth()+1)+'-'+pad(d.getDate()),add=(d,n)=>{const x=new Date(d+'T12:00:00');x.setDate(x.getDate()+n);return iso(x)},dm=d=>d.slice(0,10).split('-').reverse().join('/');
 const C=window.SPOT||{},LS=(k,v)=>{try{if(v===undefined)return JSON.parse(localStorage.getItem(k));v===null?localStorage.removeItem(k):localStorage.setItem(k,JSON.stringify(v))}catch{return null}};
 const curId=(n=new Date)=>{const h=n.getHours(),t=iso(n);return h<6?add(t,-1)+'-N':t+(h<18?'-D':'-N')};
-// My shift is only the shift of right now. The one going home keeps his page until half past, the one coming on gets his own from six
+// My shift is only the shift of right now. The one going home keeps his page until a quarter past, the one coming on gets his own from six
 const duty=id=>H.duty(id)||'',f1=n=>String(n||'').split(' ')[0],prv=i=>i.endsWith('N')?i.slice(0,10)+'-D':add(i.slice(0,10),-1)+'-N',SNM=i=>i.endsWith('N')?'Night shift':'Day shift';
-const nowId=()=>{const n=new Date,c=curId(n),half=n.getHours()%12===6&&n.getMinutes()<30;return half&&duty(c)!==B.me?prv(c):c};
+const nowId=()=>{const n=new Date,c=curId(n),half=n.getHours()%12===6&&n.getMinutes()<15;return half&&duty(c)!==B.me?prv(c):c};
 let B={rev:0,D:{}},key=null,at=curId(),mine=0,pick={},busy=0,tt,ei='',had='';
 const D=k=>Object.entries(B.D[k]||{}).map(([id,d])=>({...d,id})),T=()=>(B.D.meta?.templates?.list||[]).filter(t=>!t.rep);
 function toast(t){clearTimeout(tt);const e=$('#toast');e.textContent=t;([$('#dl'),$('#de'),$('#df'),$('#dn'),$('#du'),$('#dr'),$('#dc'),$('#dh')].find(d=>d.open)||root).append(e);e.hidden=false;tt=setTimeout(()=>e.hidden=true,4500)}
