@@ -1,4 +1,4 @@
-const N='templates-12',F=['./','config.js','app.webmanifest','icon-192.png','zp.png','zp-night.webp','zp-day.webp'];
+const N='templates-13',F=['./','config.js','app.webmanifest','icon-192.png','zp.png','zp-night.webp','zp-day.webp'];
 self.addEventListener('install',e=>{self.skipWaiting();e.waitUntil(caches.open(N).then(c=>c.addAll(F.map(f=>new Request(f,{cache:'reload'})))))});
 self.addEventListener('activate',e=>e.waitUntil(caches.keys().then(k=>Promise.all(k.filter(x=>x!==N&&x.startsWith('templates-')).map(x=>caches.delete(x)))).then(()=>clients.claim())));
 self.addEventListener('fetch',e=>{const u=new URL(e.request.url);if(e.request.method!=='GET'||u.origin!==location.origin||u.pathname.includes('/man/')||u.pathname.includes('/templates/'))return;
